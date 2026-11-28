@@ -1,6 +1,6 @@
 # Current Infrastructure Topology
 
-> **Last Audited:** 2026-11-26  
+> **Last Audited:** 2026-11-28  
 > **Sanitization Status:** Verified against the Zero Leak Policy (`GEMINI.md`). All real IPv4/IPv6 addresses, link-local MAC-derived identifiers, internal cluster IPs, and private network identifiers have been replaced with standardized placeholders.
 
 ## Architecture Overview
@@ -37,7 +37,11 @@ flowchart LR
     W1 ---|"NodePort 30500"| REG["local-registry (default)"]
     W1 ---|"NodePort 30777 / 30779"| PORT["Portainer (portainer)"]
     W1 ---|"ClusterIP 9221"| PVEEXP["pve-exporter (monitoring)"]
-    W2 ---|"ImagePullBackOff"| OMR["omr-api (omr-saas)"]
+    W2 -->|"HTTP Pull via containerd certs.d (<REGISTRY_HOST_IP>:30500)"| REG
+    W2 ---|"1/1 Running (omr-api:0.1.0)"| OMR["omr-api (omr-saas)"]
+
+    LAPTOP["Personal Laptop (Ansible Control Node)"] -.->|"SSH: containerd-http-registry.yml"| W1
+    LAPTOP -.->|"SSH: containerd-http-registry.yml"| W2
 ```
 
 ---
@@ -92,15 +96,24 @@ flowchart LR
 | `kube-system` | `kube-proxy` (DaemonSet) | All 3 nodes | `Running` | Headless metric endpoints (`kube-prom-stack-*`) |
 | `kube-flannel` | `kube-flannel-ds` (DaemonSet) | All 3 nodes | `Running` | Pod overlay network (`<POD_CIDR>`) |
 | `local-path-storage` | `local-path-provisioner` | `k8s-worker-1` | `Running` | Dynamic local PV provisioning |
-| `default` | `local-registry` | `k8s-worker-1` | `Running` | `local-registry-service` (`NodePort 5000:30500/TCP`) |
+| `default` | `local-registry` | `k8s-worker-1` | `Running` (HTTP registry enabled via `containerd` `certs.d`) | `local-registry-service` (`NodePort 5000:30500/TCP`) |
 | `default` | `httpd`, `nginx-1` | `k8s-worker-1` | `Running` | No dedicated Ingress; `mymysql` (`ClusterIP 80/TCP`) also present |
 | `monitoring` | `kube-prom-stack` (Operator, Prometheus, Grafana, `kube-state-metrics`) | `k8s-worker-1` | `Running` | `kube-prom-stack-grafana` (`NodePort 80:32000/TCP`), Prometheus (`ClusterIP 9090/TCP`) |
 | `monitoring` | `alertmanager` | `k8s-worker-2` | `Running` | `kube-prom-stack-kube-prome-alertmanager` (`ClusterIP 9093/TCP,8080/TCP`) |
 | `monitoring` | `prometheus-node-exporter` (DaemonSet) | All 3 nodes | `Running` | `ClusterIP 9100/TCP` |
 | `monitoring` | `pve-exporter` | — | Service active | `pve-exporter` (`ClusterIP 9221/TCP`) |
 | `portainer` | `portainer` | `k8s-worker-1` | `Running` | `portainer` (`NodePort 9000:30777/TCP, 9443:30779/TCP, 30776:30776/TCP`) |
-| `omr-saas` | `omr-api` | `k8s-worker-2` | `0/1 ImagePullBackOff` | `omr-api-service` (`ClusterIP 80/TCP`) |
+| `omr-saas` | `omr-api` (`omr-api:0.1.0`) | `k8s-worker-2` | `1/1 Running` (pulls from `<REGISTRY_HOST_IP>:30500`) | `omr-api-service` (`ClusterIP 80/TCP`) |
 | `backend`, `nginx` | — | — | `Active` (empty) | No running pods or services |
+
+### 5. CRI Runtime & External Ansible Automation
+
+- **Containerd 2.x Registry Configuration (`k8s-worker-1`, `k8s-worker-2`):**
+  - `/etc/containerd/config.toml` sets `config_path = '/etc/containerd/certs.d'` under `[plugins.'io.containerd.cri.v1.images'.registry]`.
+  - `/etc/containerd/certs.d/<REGISTRY_HOST_IP>:30500/hosts.toml` allows plain HTTP image pulls from the internal `local-registry` (`NodePort 30500`) at the CRI layer.
+- **External Ansible Control Node (Personal Laptop):**
+  - The Ansible control node, inventory, and playbooks reside locally on the operator's personal laptop (outside cluster VMs) with no real IP addresses hardcoded inside playbooks.
+  - Idempotent playbook `containerd-http-registry.yml` manages the `containerd` 2.x `config.toml` and `certs.d` `hosts.toml` configuration across `k8s-worker-1` (`<K8S_WORKER_01_IP>`) and `k8s-worker-2` (`<K8S_WORKER_02_IP>`).
 
 > **Operational Observation:** Most scheduled workloads across `k8s-worker-1`, `k8s-worker-2`, and `k8s-master` showed synchronized restarts ~9 minutes prior to this scan, consistent with a recent host or cluster reboot.
 
@@ -110,7 +123,7 @@ flowchart LR
 
 1. **Hypervisor & Virtualization Layer (Proxmox VE):** Proxmox isolates workloads at the kernel/OS level. `cloudflared` runs in an LXC container (`VMID 100`) because it only needs a lightweight Linux user space to maintain an outbound tunnel, whereas the Kubernetes nodes (`VMID 200–202`) run as full KVM virtual machines cloned from `ubuntu-2204-template` (`VMID 9000`) so each node gets its own kernel, `containerd` runtime, and `iptables`/Flannel networking.
 2. **Bridged Networking (`vmbr0`):** Proxmox connects the physical NIC (`nic0`), the LXC `veth100i0`, and the VM `tap` interfaces onto `vmbr0`, allowing `cloudflared` and all three Kubernetes VMs to sit on the same Layer-2 `<INTERNAL_SUBNET>` broadcast domain.
-3. **Kubernetes Scheduling Skew:** Notice `k8s-worker-1` (`3072 MB` RAM) runs most workloads (Prometheus, Grafana, `local-registry`, Portainer, `local-path-provisioner`, `httpd`, `nginx-1`), while `k8s-worker-2` (`2048 MB` RAM) hosts Alertmanager and the failing `omr-api` pod.
+3. **Kubernetes Scheduling Skew & Internal Registry Flow:** Notice `k8s-worker-1` (`3072 MB` RAM) runs most platform workloads (Prometheus, Grafana, `local-registry`, Portainer, `local-path-provisioner`, `httpd`, `nginx-1`), while `k8s-worker-2` (`2048 MB` RAM) hosts Alertmanager and `omr-api` (`omr-saas`), which pulls `omr-api:0.1.0` over HTTP from `<REGISTRY_HOST_IP>:30500` via `containerd` `certs.d` rules automated by Ansible.
 
 ---
 
@@ -120,3 +133,4 @@ flowchart LR
 - **Why Flannel CNI?** Flannel provides a simple VXLAN overlay network (`<POD_CIDR>`) across VMs with minimal configuration overhead, making it ideal for learning Kubernetes pod-to-pod routing before adopting more advanced CNIs like Cilium.
 - **Why Cloudflare Tunnel Instead of Port Forwarding?** `cloudflared` initiates outbound-only encrypted connections from LXC `100` to Cloudflare Edge, exposing internal services without opening inbound ports on the home router or revealing the residential public IP.
 - **Why `kube-prom-stack` + `pve-exporter`?** Combining Kubernetes metrics (`node-exporter`, `kube-state-metrics`) with Proxmox metrics (`pve-exporter`) gives end-to-end visibility from physical host disk/memory down to individual container restarts.
+- **Why `containerd` 2.x `certs.d` (`hosts.toml`) + External Ansible Control Node?** In `containerd` 2.x, registry configuration is decoupled from the monolithic `config.toml` into per-registry `hosts.toml` files under `config_path = '/etc/containerd/certs.d'`. Managing those files with an idempotent Ansible playbook (`containerd-http-registry.yml`) from an external laptop control node avoids configuration drift across workers without installing automation tooling inside the cluster nodes.

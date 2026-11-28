@@ -1,7 +1,7 @@
 # Infrastructure Improvement Roadmap
 
-> **Last Updated:** 2026-11-26  
-> **Baseline:** Single-node Proxmox VE host running 1 LXC (`cloudflared`) and a 3-node Kubernetes `v1.29.15` cluster (`k8s-master`, `k8s-worker-1`, `k8s-worker-2`).
+> **Last Updated:** 2026-11-28  
+> **Baseline:** Single-node Proxmox VE host running 1 LXC (`cloudflared`) and a 3-node Kubernetes `v1.29.15` cluster (`k8s-master`, `k8s-worker-1`, `k8s-worker-2`), with `omr-api:0.1.0` (`1/1 Running`) served from `local-registry` and worker `containerd` 2.x configured via Ansible (`containerd-http-registry.yml`).
 
 This roadmap translates the current architecture audit into focused, learning-oriented milestones across four key platform engineering domains: **Container Registry**, **Ingress & Networking**, **Observability**, and **GitOps & CI/CD**.
 
@@ -11,23 +11,24 @@ This roadmap translates the current architecture audit into focused, learning-or
 
 | Area | Current State | Identified Gap / Risk |
 | :--- | :--- | :--- |
-| **Container Registry** | In-cluster `local-registry` exposed on HTTP `NodePort 30500` with `local-path` storage | No TLS, no authentication/RBAC, no image vulnerability scanning, single-node disk coupling; `omr-api` in `omr-saas` is stuck in `ImagePullBackOff` |
+| **Container Registry** | In-cluster `local-registry` (`NodePort 30500`) actively serving `omr-api:0.1.0` (`1/1 Running`) via `containerd` 2.x `certs.d` HTTP `hosts.toml` | No TLS (relies on HTTP `hosts.toml`), no authentication/RBAC, no image vulnerability scanning, and single-node `local-path` disk coupling |
 | **Ingress & Routing** | Services exposed via `NodePort` (`30500`, `30777`, `32000`); `nginx` namespace is empty | No centralized L7 Ingress Controller or automatic TLS (`cert-manager`), forcing `cloudflared` to target static node ports |
 | **Observability** | `kube-prom-stack` (Prometheus, Grafana, Alertmanager) + `pve-exporter` deployed | Missing centralized log aggregation (Loki), no distributed tracing, ephemeral dashboard changes, and no automated alert routing |
-| **GitOps & CI/CD** | Manual `kubectl` deployments; `ubuntu-2204-template` (VMID `9000`) exists on Proxmox | No declarative GitOps reconciliation (ArgoCD), no CI build/push pipelines, and no IaC automation (OpenTofu/Ansible) managing VMs |
+| **GitOps & CI/CD** | Idempotent Ansible playbook (`containerd-http-registry.yml`) run from personal laptop; `ubuntu-2204-template` (VMID `9000`) on Proxmox | No declarative GitOps reconciliation (ArgoCD), no CI build/push pipelines, and OpenTofu/Ansible infrastructure code not yet consolidated in `infrastructure/` |
 | **Storage & Resilience** | `local-path` StorageClass (`Delete` reclaim policy); `local-lvm` on single SSD (`476.9 GB`) | Volumes are pinned to individual worker nodes; `Delete` reclaim policy risks data loss on PVC deletion; no off-host backups |
 
 ---
 
 ## Milestone 1: Stabilize Container Registry & Fix `omr-api`
 
-**Goal:** Move from an unauthenticated HTTP registry to a secure, production-like artifact store and resolve the `ImagePullBackOff` failure in `omr-saas`.
+**Goal:** Move from an unauthenticated HTTP registry to a secure, production-like artifact store while keeping internal workload delivery reliable.
 
-- **1.1 Diagnose and Fix `omr-api` (`omr-saas`):**
-  - Inspect pod events (`kubectl describe pod -n omr-saas`) to confirm whether `ImagePullBackOff` is caused by an insecure HTTP `containerd` mirror config, missing image tag, or unreachable `local-registry`.
-  - Configure `containerd` registry mirrors or TLS so worker nodes trust the internal registry securely.
-- **1.2 Upgrade Registry Capabilities:**
-  - Introduce **Harbor** (or secure the existing OCI registry with TLS + basic auth + `Retain` PersistentVolume).
+- **1.1 Diagnose and Fix `omr-api` (`omr-saas`) — Completed (`2026-11-28`):**
+  - Pushed `omr-api:0.1.0` to `local-registry` (`NodePort 30500`) and updated the `omr-api` deployment to pull from `<REGISTRY_HOST_IP>:30500`.
+  - Resolved `containerd` 2.x CRI compatibility on `k8s-worker-1` and `k8s-worker-2` by setting `config_path = '/etc/containerd/certs.d'` under `[plugins.'io.containerd.cri.v1.images'.registry]` in `/etc/containerd/config.toml` and provisioning `/etc/containerd/certs.d/<REGISTRY_HOST_IP>:30500/hosts.toml` via Ansible (`containerd-http-registry.yml`).
+  - Verified `omr-api` is `1/1 Running` on `k8s-worker-2`.
+- **1.2 Upgrade Registry Capabilities (Next):**
+  - Introduce **Harbor** (or secure the existing OCI registry with TLS + basic auth + `Retain` PersistentVolume) to replace plain HTTP `hosts.toml` exceptions.
   - Enable image retention policies to prevent `local-lvm` (`348.8 GB` thin pool) exhaustion.
   - Integrate **Trivy** scanning to flag vulnerable OS/library packages in pushed images.
 
@@ -64,8 +65,9 @@ This roadmap translates the current architecture audit into focused, learning-or
 
 **Goal:** Replace imperative `kubectl` commands and manual VM cloning with reproducible Git-driven workflows.
 
-- **4.1 Automate Proxmox Provisioning (OpenTofu + Ansible):**
-  - Codify VM creation from `ubuntu-2204-template` (VMID `9000`) inside `infrastructure/` using OpenTofu/Terraform (`bpg/proxmox` or `telmate/proxmox`) and configure Kubernetes prerequisites with Ansible.
+- **4.1 Consolidate Proxmox Provisioning & Node Automation (OpenTofu + Ansible):**
+  - Codify VM creation from `ubuntu-2204-template` (VMID `9000`) inside `infrastructure/` using OpenTofu/Terraform (`bpg/proxmox` or `telmate/proxmox`).
+  - Version sanitized Ansible playbooks (building on the external laptop control-node pattern used for `containerd-http-registry.yml`, keeping real inventory IPs out of Git) inside `infrastructure/ansible/`.
 - **4.2 Implement CI Pipelines (GitHub Actions):**
   - Build container images on push, run linting/vulnerability scans (Trivy + `kubeconform`), and push signed/tagged artifacts to the container registry.
 - **4.3 Deploy ArgoCD for GitOps Continuous Delivery:**
